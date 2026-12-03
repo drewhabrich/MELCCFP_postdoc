@@ -1,15 +1,15 @@
 ## ------------------------------- ##
-## Script name: 07-SDM_overlap
+## Script name: 06-SDM_overlap
 ##
 ## Purpose of script: Overlay the kernel-smoothed corridor density surface
-# (script 06) with an externally-produced species distribution model (SDM)
+# (script 05) with an externally-produced species distribution model (SDM)
 # raster, to get a species-specific connectivity map -- how well does the
 # traced corridor network line up with independently-modeled suitable
 # habitat? Only runs for species with an SDM raster available
-# (species_metadata.csv's sdm_raster_path, set by setup_species_from_xlsx.R
-# by matching each species' scientific name against Data/Spatial/SDMs/
-# -- species without a match there are skipped, since SDMs aren't expected
-# for every species).
+# (species_sdm_path() in setup_script.R matches each species' scientific
+# name in specieslist.xlsx against the SDMs cropped by script 00 -- species
+# without a match there are skipped, since SDMs aren't expected for every
+# species).
 #
 # Adapted from a worked example script (Suitable_habitat_overlap.R):
 #   1. drop the bottom `quantile_cutoff` of corridor density values as
@@ -24,9 +24,9 @@
 # from) started by extend()-ing the corridor raster out to the FULL study
 # area, filling the new cells with the corridor raster's own minimum. At
 # this project's scale that reintroduces the exact full-modelling-extent
-# cost scripts 03/05/06 already had to be fixed for --
+# cost scripts 02/04/05 already had to be fixed for --
 # {species}_corridor_density.tif is already cropped to that species' own
-# corridor network (script 06's per-edge design), and blowing it back up
+# corridor network (script 05's per-edge design), and blowing it back up
 # to province scale just to pad mostly-empty space with a near-constant
 # background value isn't worth the cost, especially since nothing
 # downstream of this script needs a full-extent raster. So this version
@@ -46,29 +46,33 @@ suppressMessages(suppressWarnings(source(file.path("Scripts", "Analysis", "setup
 ## ---- Sample test: restrict to a couple of example species ----
 ## Set to NULL to run the full species list; set to a vector of species
 ## codes to test/compare just those species instead.
-species_subset <- c("ASFL")  # e.g. NULL for all species
-#species_subset <- c("MAAM", "ASFL", "DOOR", "DRPI", "AQCH")  # e.g. NULL for all species
+#species_subset <- c("ASFL")  # e.g. NULL for all species
+species_subset <- c("MAAM", "ASFL", "DOOR", "DRPI", "AQCH")  # e.g. NULL for all species
 overwrite <- TRUE  # set TRUE to force recomputation of species already done
 
 ## quantile_cutoff (fraction of the lowest corridor density values dropped
 ## as noise) is set in setup_script.R; the overlay itself is sdm_overlap()
 ## in pipeline_functions.R.
 
-## reads script 06's density_dir, writes sdm_overlap_dir (both set in setup_script.R)
+## reads script 05's density_dir, writes sdm_overlap_dir (both set in setup_script.R)
 if (!dir.exists(sdm_overlap_dir)) dir.create(sdm_overlap_dir)
 
-species_meta <- read_csv(here(tabular_dir, "species_metadata.csv"), show_col_types = FALSE)
+specieslist <- readxl::read_excel(here(tabular_dir, "specieslist.xlsx"))
 if (!is.null(species_subset)) {
-  species_meta <- species_meta %>% filter(species %in% species_subset)
+  specieslist <- specieslist %>% filter(species %in% species_subset)
 }
+## Networks to run (species_runs()): "pa" = PA-only, "ss" = habitat stepping stones
+networks <- c("pa", "ss")
+runs <- species_runs(specieslist, networks)
 
 # Load the study extent and PA nodes for the loop
 study_area <- vect(here(output_dir, "study_area.shp"))
 nodes_v <- vect(here(pa_patches_dir, "pa_ctroidnodes.shp"))
 
 # Loop over each species to get the overlap with the LC corridor and the SDM model
-for (i in seq_len(nrow(species_meta))) {
-  sp <- species_meta$species[i]
+for (r in seq_len(nrow(runs))) {
+  sp <- runs$run[r]     # the run: species code, or {species}_ss (stepping stones)
+  i <- runs$row[r]     # its species' row of specieslist
   out_path <- file.path(sdm_overlap_dir, paste0(sp, "_habitat_overlap.tif"))
 
   if (file.exists(out_path) && !overwrite) {
@@ -76,7 +80,7 @@ for (i in seq_len(nrow(species_meta))) {
     next
   }
 
-  sdm_path <- species_meta$sdm_raster_path[i]
+  sdm_path <- species_sdm_path(specieslist$sci_name[i])
   if (is.na(sdm_path) || !file.exists(sdm_path)) {
     message(sp, ": no SDM raster available -- skipping.")
     next
@@ -84,7 +88,7 @@ for (i in seq_len(nrow(species_meta))) {
 
   corridor_path <- file.path(density_dir, paste0(sp, "_corridor_density.tif"))
   if (!file.exists(corridor_path)) {
-    warning(sp, ": missing ", corridor_path, " -- run script 06 first. Skipping.")
+    warning(sp, ": missing ", corridor_path, " -- run script 05 first. Skipping.")
     next
   }
 

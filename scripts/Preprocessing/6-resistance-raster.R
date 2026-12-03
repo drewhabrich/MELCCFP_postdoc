@@ -1,7 +1,8 @@
 ## Prepare species habitat layers
 ##
 ## Written by Carina Rauen Firkowski
-## 
+## Modified by Andrew Habrich
+
 ## Description:
 ## This script prepares the resistance layer based on a crosswalk table between
 ## LULC classes and resistance values. If available, the resistance layer is 
@@ -9,13 +10,21 @@
 ## pixels of LULC classes representing good habitat that overlap with predicted
 ## suitable habitat based on the model.
 ##
-## Note: 
-## This code currently only works for the short-eared owl, bobolink, and 
-## pileated woodpecker. It does not take into consideration forest cover type
-## preferences.
+## Note:
+## The habitat model step currently only works for the short-eared owl.
+## Forest (LULC class 2) starts from one resistance value per species; species
+## with a column in age_res_penalty.csv and/or cover_type_res_penalty.csv get
+## rank penalties (doubling steps: resistance x 2^penalty) added on forest
+## pixels by age class and/or cover type (deciduous, mixed, coniferous).
+##
+## Adding a species: add a column named with its species code to
+## lulc_res_reclass.csv (one resistance value per LULC class, no blanks),
+## optionally a column to age_res_penalty.csv and/or
+## cover_type_res_penalty.csv, and add the code to spp_list below.
 ##
 ## Outputs:
 ## - tif, species-specific resistance raster at modelling extent
+##   (res_model_{species}.tif), read by the Analysis scripts 02, 04 and 07
 
 
 
@@ -29,6 +38,10 @@ lulc_raster <- rast(file.path(output_dir, "lulc_road_model.tif"))
 
 # Load age class map
 age_raster <- rast(file.path(output_dir, "age_model.tif"))
+
+# Load forest cover type map (forest pixels only:
+# 1 = deciduous, 2 = mixed, 3 = coniferous)
+cover_type_raster <- rast(file.path(output_dir, "cover_type_model.tif"))
 
 
 
@@ -94,12 +107,25 @@ age_penalty_table <- read.csv(
   header = TRUE
 )
 
+# Load forest cover type penalty crosswalk
+type_penalty_table <- read.csv(
+  file.path(tabular_dir, "Crosswalks", "cover_type_res_penalty.csv"),
+  header = TRUE
+)
+
 # Species list
-spp_list <- c("ASFL", "DOOR", "DRPI")
+#spp_list <- c("ASFL", "AQCH", "DOOR", "DRPI", "MAAM")
+spp_list <- c("DRPI")
 
 # Get resistance layer for each species
 for(spp in spp_list){
-  
+
+  # Skip species without a complete column in the resistance crosswalk
+  if(!spp %in% names(res_reclass_table) || anyNA(res_reclass_table[[spp]])){
+    warning(spp, ": missing or incomplete column in lulc_res_reclass.csv -- skipping.")
+    next
+  }
+
   # Get column for target species
   spp_id <- which(colnames(res_reclass_table) == spp)
   
@@ -115,30 +141,34 @@ for(spp in spp_list){
     res_model <- merge(habitat_res_model, res_model)
   }
   
+  # Forest penalties (age class and/or cover type), in rank (doubling) steps.
+  # Each table is optional per species; the penalties add together.
+  penalty_rasters <- list()
+
   # If age penalty applies to species
   if(spp %in% names(age_penalty_table)){
-    
-    # Get column for target species in age penalty table
-    spp_age_id <- which(colnames(age_penalty_table) == spp)
-    
-    # Reclassify age class map into penalties
-    age_penalty_raster <- classify(
-      x = age_raster, 
-      rcl = age_penalty_table[,c(1, spp_age_id)]
+    penalty_rasters$age <- classify(
+      x = age_raster,
+      rcl = age_penalty_table[, c("forest_age_class_id", spp)]
     )
-    
-    # Set NAs to zero
-    age_penalty_raster[is.na(age_penalty_raster)] <- 0
-    
-    # Convert resistance back to ranks
-    ranks_model <- log2(res_model)
-    
-    # Add penalties to ranks
-    ranks_penalty_model <- ranks_model + age_penalty_raster
-    
-    # Convert ranks back to resistance
-    res_model <- 2^ranks_penalty_model
-    
+  }
+
+  # If cover type penalty applies to species
+  if(spp %in% names(type_penalty_table)){
+    penalty_rasters$type <- classify(
+      x = cover_type_raster,
+      rcl = type_penalty_table[, c("cover_type_id", spp)]
+    )
+  }
+
+  if(length(penalty_rasters) > 0){
+
+    # Set NAs (non-forest pixels) to zero and sum the penalties
+    penalty_raster <- sum(rast(lapply(penalty_rasters, subst, from = NA, to = 0)))
+
+    # Convert resistance to ranks, add penalties, convert back to resistance
+    res_model <- 2^(log2(res_model) + penalty_raster)
+
   }
   
   # Write to file

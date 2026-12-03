@@ -2,8 +2,8 @@
 ## Script name: pipeline_functions
 ##
 ## Purpose of script: The per-species core of every pipeline stage
-##   (setup_species_from_xlsx.R, 01-07) as plain functions, shared by the
-##   stage scripts AND the sensitivity analysis (08/09) -- so a sensitivity
+##   (01, 01b, 02-06, 08) as plain functions, shared by the
+##   stage scripts AND the sensitivity analysis (07) -- so a sensitivity
 ##   run executes exactly the production code, with only its input
 ##   parameters changed. Sourced at the end of setup_script.R; never source
 ##   it on its own (it relies on the packages, template_raster, kernel
@@ -27,201 +27,16 @@
 # environment()) for the same reason.
 # ============================================================
 
-## 1. Species rank tables (setup_species_from_xlsx.R) ##########################
-## Albert et al. 2017 doubling scheme -- see setup_species_from_xlsx.R's
-## header for the full description of the lookup tables these read.
-
-non_forest_categories <- c(wetland_open = "wetland_open", wetland_forested = "wetland_forested",
-                           grass = "grass", shrub = "shrub", agriculture = "agriculture")
-forest_type_cols <- c(conif = "conif", decid = "decid", mixed = "mixed")
-
-# Water (LULC_code 4) isn't in non_forest_categories -- it uses a shared
-# fixed_rank (landcover_class_lookup.csv) like Urban/roads, adjusted per
-# species by dispersal_type: species that cross water cheaply (flying,
-# aquatic) get a lower rank; fossorial species get a higher one.
-dispersal_type_water_adjustment <- c(flying = -1, aquatic = -1, fossorial = 1, terrestrial = 0)
-
-# Roads/railway (LULC_codes 100/200/300/400/500/600) also use a shared
-# fixed_rank -- flying species can cross these cheaply (fly over), so they
-# get a rank discount; other dispersal types are unaffected.
-road_rail_codes <- c(100, 200, 300, 400, 500, 600)  # Major/Minor/Forestry A-C roads, Railway
-dispersal_type_road_adjustment <- c(flying = -1, aquatic = 0, fossorial = 0, terrestrial = 0)
-
-## One species' landcover / forest-type / forest-age-penalty rank tables.
-## `sp_row` is that species' single row of the xlsx "top10" sheet.
-build_rank_tables <- function(sp_row, landcover_lookup, forest_type_lookup, forest_age_lookup,
-                              rank_scale) {
-  sp <- sp_row$species[1]
-
-  # ---- forest type rank table (applied only within forest LULC cells) ----
-  # (computed before the land-cover table below, so its average can seed
-  # the Forest fallback rank used there)
-  sp_rank_by_type <- tibble(
-    type_category    = names(forest_type_cols),
-    suitability = unlist(sp_row[1, forest_type_cols], use.names = FALSE)
-  ) %>%
-    left_join(rank_scale %>% dplyr::select(suitability, rank), by = "suitability")
-
-  # Forest (LULC_code 2) fallback -- used by build_resistance() only for
-  # forest cells where forest_type/forest_age data is missing. This
-  # species' average rank across its own conif/decid/mixed suitability,
-  # i.e. assume typical forest suitability when the exact type/age can't
-  # be determined.
-  forest_fallback_rank <- round(mean(sp_rank_by_type$rank, na.rm = TRUE))
-
-  forest_type_rank_tbl <- forest_type_lookup %>%
-    left_join(sp_rank_by_type %>% dplyr::select(type_category, rank), by = "type_category") %>%
-    dplyr::select(forest_type_class, rank)
-
-  if (any(is.na(forest_type_rank_tbl$rank))) {
-    warning(sp, ": some forest_type classes have no resolvable rank -- check ",
-            "forest_type_class_lookup.csv's type_category values match conif/decid/mixed.")
-  }
-
-  # ---- non-forest land-cover rank table ----
-  sp_rank_by_category <- tibble(
-    habitat_category = names(non_forest_categories),
-    suitability = unlist(sp_row[1, non_forest_categories], use.names = FALSE)
-  ) %>%
-    left_join(rank_scale %>% dplyr::select(suitability, rank), by = "suitability")
-
-  if (any(is.na(sp_rank_by_category$rank))) {
-    warning(sp, ": suitability tier not found in suitability_rank_scale.csv for some ",
-            "habitat categories -- check spelling matches exactly (e.g. 'Highly suitable').")
-  }
-
-  water_adjustment <- dispersal_type_water_adjustment[sp_row$dispersal_type[1]]
-  if (is.na(water_adjustment)) {
-    warning(sp, ": dispersal_type '", sp_row$dispersal_type[1],
-            "' not recognized -- no water rank adjustment applied.")
-    water_adjustment <- 0
-  }
-
-  road_adjustment <- dispersal_type_road_adjustment[sp_row$dispersal_type[1]]
-  if (is.na(road_adjustment)) {
-    warning(sp, ": dispersal_type '", sp_row$dispersal_type[1],
-            "' not recognized -- no road/rail rank adjustment applied.")
-    road_adjustment <- 0
-  }
-
-  landcover_rank_tbl <- landcover_lookup %>%
-    filter(LULC_code != 2) %>%
-    left_join(sp_rank_by_category %>% dplyr::select(habitat_category, rank), by = "habitat_category") %>%
-    mutate(rank = coalesce(fixed_rank, rank)) %>%
-    mutate(rank = if_else(LULC_code == 4, pmax(rank + water_adjustment, 0), rank)) %>%
-    mutate(rank = if_else(LULC_code %in% road_rail_codes, pmax(rank + road_adjustment, 0), rank)) %>%
-    dplyr::select(cover_class = LULC_code, rank) %>%
-    bind_rows(tibble(cover_class = 2, rank = forest_fallback_rank))
-
-  if (any(is.na(landcover_rank_tbl$rank))) {
-    warning(sp, ": ", sum(is.na(landcover_rank_tbl$rank)),
-            " non-forest land-cover class(es) have no resolvable rank -- check ",
-            "landcover_class_lookup.csv's habitat_category/fixed_rank values.")
-  }
-
-  # ---- forest age penalty table (applied only within forest LULC cells) ----
-  # sp_row's forest_age column is a comma-separated list of this species'
-  # preferred age classes, e.g. "mature, forêt ancienne". Penalty per
-  # raster class is the minimum ordinal distance (forest_age_class_lookup.csv)
-  # across all of a species' preferred categories -- best-case match wins.
-  preferred_ages <- sp_row$forest_age[1] %>%
-    str_split(",") %>%
-    unlist() %>%
-    str_trim()
-
-  age_penalty_tbl <- forest_age_lookup %>%
-    filter(age_category %in% preferred_ages) %>%
-    group_by(forest_age_class) %>%
-    summarize(penalty = min(distance), .groups = "drop")
-
-  if (nrow(age_penalty_tbl) != 5) {
-    warning(sp, ": forest age penalty table doesn't cover all 5 classes -- check ",
-            "specieslist.xlsx's forest_age value(s) match forest_age_class_lookup.csv's ",
-            "age_category values exactly (', ' is required as list separator).")
-  }
-
-  list(landcover = landcover_rank_tbl, forest_type = forest_type_rank_tbl,
-       age_penalty = age_penalty_tbl)
-}
-
-## 2. Resistance raster (02) ###################################################
-
-## The three land-cover-derived input rasters, aligned to the shared 30 m
-## reference grid (template_raster) once, up front, if needed (nearest
-## neighbour -- all categorical), plus the forest mask (LULC class 2).
-load_resistance_inputs <- function() {
-  align_categorical <- function(r, target, label) {
-    if (!compareGeom(target, r, stopOnError = FALSE)) {
-      message(label, " grid doesn't match the reference grid -- resampling (nearest neighbor).")
-      r <- resample(r, target, method = "near")
-    }
-    r
-  }
-  landcover   <- align_categorical(rast(here(output_dir, "lulc_road_model.tif")), template_raster, "Land cover")
-  forest_type <- align_categorical(rast(here(output_dir, "cover_type_model.tif")), template_raster, "Forest type")
-  forest_age  <- align_categorical(rast(here(output_dir, "age_model.tif")), template_raster, "Forest age")
-  list(landcover = landcover, forest_type = forest_type, forest_age = forest_age,
-       forest_mask = landcover == 2)
-}
-
-## ALBERT ET AL. 2017 DOUBLING SCALE: resistance = 2^total_rank (rank 0 ->
-## 1, each worse rank step doubles the cost). `rank_tbls` is
-## list(landcover, forest_type, age_penalty), as returned by
-## build_rank_tables() or read back from its CSVs. `forest_unsuitable_rank`
-## is the rank of the "Unsuitable" tier; forest types at or above it get
-## their age penalty capped at unsuitable_age_penalty_cap (NULL = no cap).
-## Writes to `out_path` and returns this species' worst-case rank (from its
-## tables, not hardcoded).
-build_resistance <- function(rank_tbls, landcover, forest_type, forest_age, forest_mask,
-                             out_path, forest_unsuitable_rank = NULL) {
-  lulc_rank <- classify(landcover, as.matrix(rank_tbls$landcover))
-  forest_type_rank <- classify(forest_type, as.matrix(rank_tbls$forest_type))
-  age_penalty <- classify(forest_age, as.matrix(rank_tbls$age_penalty))
-
-  # Forest types the species rates Unsuitable (type rank >= the Unsuitable
-  # tier's rank) get at most unsuitable_age_penalty_cap
-  # of age penalty -- unsuitable forest tops out level with urban. The cap is
-  # per forest-type cell, so suitable types keep their full age penalty.
-  if (!is.null(forest_unsuitable_rank)) {
-    age_penalty <- ifel(forest_type_rank >= forest_unsuitable_rank,
-                        min(age_penalty, unsuitable_age_penalty_cap), age_penalty)
-  }
-
-  forest_total_rank <- forest_type_rank + age_penalty
-  # Forest cells where forest_type/forest_age data is missing (forest_total_rank
-  # is NA there) fall back to lulc_rank's Forest row -- this species' average
-  # conif/decid/mixed rank (see build_rank_tables()) -- instead of
-  # propagating NA into the resistance raster.
-  total_rank <- ifel(forest_mask,
-                      ifel(is.na(forest_total_rank), lulc_rank, forest_total_rank),
-                      lulc_rank)
-
-  # worst-case forest rank: a type at/above the Unsuitable rank only takes the capped penalty
-  type_ranks <- rank_tbls$forest_type$rank
-  max_penalty <- max(rank_tbls$age_penalty$penalty, na.rm = TRUE)
-  forest_max <- if (is.null(forest_unsuitable_rank)) {
-    max(type_ranks, na.rm = TRUE) + max_penalty
-  } else {
-    max(type_ranks + ifelse(type_ranks >= forest_unsuitable_rank,
-                            min(max_penalty, unsuitable_age_penalty_cap), max_penalty), na.rm = TRUE)
-  }
-  max_rank <- max(max(rank_tbls$landcover$rank, na.rm = TRUE), forest_max)
-
-  # true doubling scale: rank 0 -> 1, each rank step doubles the cost
-  species_resistance <- 2^total_rank
-
-  writeRaster(species_resistance, out_path, overwrite = TRUE)
-  invisible(max_rank)
-}
-
-## 3. Dispersal kernel + candidate PA pairs (01) ###############################
+## 1. Dispersal kernel + candidate PA pairs (01) ###############################
 
 ## A species' negative-exponential kernel: dispersal_km is the median
 ## (p_ref = 0.5) dispersal distance; search_radius is where the kernel
-## drops to p_threshold (= dispersal_km * log2(1 / p_threshold)).
+## drops to p_threshold (= dispersal_km * log2(1 / p_threshold)), capped at
+## max_search_radius_km (setup_script.R) for far-dispersing species.
 species_kernel <- function(dispersal_km, p_threshold = kernel_p_threshold) {
   alpha <- dispersal_kernel_alpha(d_ref = dispersal_km * 1000, p_ref = 0.5)
-  list(alpha = alpha, p_threshold = p_threshold, search_radius = -log(p_threshold) / alpha)
+  list(alpha = alpha, p_threshold = p_threshold,
+       search_radius = min(-log(p_threshold) / alpha, max_search_radius_km * 1000))
 }
 
 ## Worker: exact edge-to-edge distance for one chunk of pairs. `pa_sf` is a
@@ -235,18 +50,16 @@ compute_chunk_dist <- function(rows) {
 ## Candidate PA pairs within `kernel$search_radius`, edge-to-edge: sparse
 ## neighbour list from st_is_within_distance() (spatial index -- fast),
 ## then exact st_distance() for just those pairs, spread over `cl` (which
-## must already have `pa_sf` exported). Species with dispersal_km >
-## sparsify_dispersal_km are sparsified to each PA's sparsify_knn nearest
-## partners plus the Euclidean-MST edges (see 01's header). Returns a
+## must already have `pa_sf` exported). Returns a
 ## tibble(from, to, euclidean_dist, euclidean_kernel_prob), or NULL if no
 ## pair is within range.
-find_candidate_pairs <- function(pa_sf, site_ids, dispersal_km, kernel, cl, n_workers, sp = "") {
+find_candidate_pairs <- function(pa_sf, site_ids, kernel, cl, n_workers, sp = "") {
   search_radius <- kernel$search_radius
 
   ## NOTE: this prefilter only helps as much as the search radius actually
-  ## excludes -- a species with a huge radius can still end up with a
-  ## candidate set approaching the full N^2/2 pairs, in which case the
-  ## exact-distance step below is genuinely a lot of work, not a hang.
+  ## excludes -- a species at the max_search_radius_km cap still gets tens
+  ## of thousands of pairs, in which case the exact-distance step below is
+  ## genuinely a lot of work, not a hang.
   nbrs <- st_is_within_distance(pa_sf, dist = search_radius, sparse = TRUE)
   pairs <- bind_rows(lapply(seq_along(nbrs), function(idx) {
     js <- nbrs[[idx]][nbrs[[idx]] > idx]  # from < to only -- drop self-matches and duplicate pairs
@@ -292,44 +105,236 @@ find_candidate_pairs <- function(pa_sf, site_ids, dispersal_km, kernel, cl, n_wo
     filter(euclidean_dist <= search_radius) %>%  # defensive: guards any index/exact boundary mismatch
     mutate(euclidean_kernel_prob = dispersal_probability(euclidean_dist, kernel$alpha))
 
-  ## A very large dispersal distance makes the search radius approach or
-  ## exceed the study area, so essentially every PA pair survives the
-  ## prefilter -- and cost-distance for pairs hundreds of km apart at 30 m
-  ## is infeasible (each crop spans ~1e8+ cells). An MST only needs each
-  ## node's short links plus enough bridges to stay connected, so keep each
-  ## PA's `sparsify_knn` nearest partners (edge-to-edge) plus the Euclidean-
-  ## MST edges (which guarantee the pruned graph stays connected).
-  if (dispersal_km > sparsify_dispersal_km) {
-    n_before <- nrow(candidates)
-    candidates <- candidates %>% mutate(pair_id = row_number())
-
-    knn_ids <- bind_rows(
-      candidates %>% transmute(node = from, pair_id, euclidean_dist),
-      candidates %>% transmute(node = to,   pair_id, euclidean_dist)
-    ) %>%
-      group_by(node) %>%
-      slice_min(euclidean_dist, n = sparsify_knn, with_ties = FALSE) %>%
-      pull(pair_id)
-
-    euc_graph <- igraph::graph_from_data_frame(
-      candidates %>% dplyr::select(from, to, euclidean_dist, pair_id), directed = FALSE
-    )
-    euc_mst <- igraph::mst(euc_graph, weights = igraph::E(euc_graph)$euclidean_dist)
-    mst_ids <- igraph::E(euc_mst)$pair_id
-
-    candidates <- candidates %>%
-      filter(pair_id %in% union(knn_ids, mst_ids)) %>%
-      dplyr::select(-pair_id)
-
-    message("  ", sp, ": dispersal_km = ", dispersal_km, " > ", sparsify_dispersal_km,
-            " -- sparsified to k-NN (k = ", sparsify_knn, ") + Euclidean-MST edges: ",
-            n_before, " -> ", nrow(candidates), " pair(s)")
-  }
-
   candidates
 }
 
-## 4. Cost-distance (03) #######################################################
+## 1b. Habitat stepping stones (01b) ##########################################
+
+## The editable habitat rules in habitat_rules_dir (setup_script.R): three
+## class tables with one 1/0 column per species -- LULC class, forest age
+## class, forest cover type -- and habitat_params.csv, one row per species.
+read_habitat_rules <- function(dir = habitat_rules_dir) {
+  list(
+    lulc   = read.csv(file.path(dir, "lulc_habitat.csv")),
+    age    = read.csv(file.path(dir, "age_habitat.csv")),
+    cover  = read.csv(file.path(dir, "cover_type_habitat.csv")),
+    params = read.csv(file.path(dir, "habitat_params.csv"), na.strings = c("", "NA"))
+  )
+}
+
+## One species' 1/0 column of a class table, as a lookup (ids -> ok). Stops
+## when the species has no column or a blank in it, so a half-filled table
+## can't silently turn classes into non-habitat.
+habitat_lookup <- function(tbl, sp) {
+  if (!sp %in% names(tbl)) stop("habitat rules: no ", sp, " column in a class table")
+  if (anyNA(tbl[[sp]])) stop("habitat rules: blank values in the ", sp, " column of a class table")
+  list(ids = tbl[[1]], ok = as.integer(tbl[[sp]] != 0))
+}
+
+## terra::lapp() worker for habitat_mask(): habitat when the LULC class is 1 and,
+## on cells where the age / cover-type rasters have a value (forest pixels),
+## the age class and cover type are 1 too -- the same "forest pixels only"
+## rule as the age/cover penalties in Preprocessing/6-resistance-raster.R.
+## Classes missing from a table count as 0.
+habitat_cells <- function(lulc, age, cover, lulc_lk, age_lk, cover_lk) {
+  h <- lulc_lk$ok[match(lulc, lulc_lk$ids)]
+  h[is.na(h)] <- 0L
+  a <- age_lk$ok[match(age, age_lk$ids)]
+  h[!is.na(age) & (is.na(a) | a == 0L)] <- 0L
+  cv <- cover_lk$ok[match(cover, cover_lk$ids)]
+  h[!is.na(cover) & (is.na(cv) | cv == 0L)] <- 0L
+  h[is.na(lulc)] <- NA
+  h
+}
+
+## Grows a 1/0 raster by `radius_m`: a cell becomes 1 when a 1-cell's centre
+## lies within radius_m of its own (circular focal max). Radii under one cell
+## leave it unchanged.
+dilate_mask <- function(x, radius_m, ...) {
+  k_m <- floor(radius_m / res(x)[1]) * res(x)[1]
+  if (k_m < res(x)[1]) return(x)
+  w <- (focalMat(x, k_m, type = "circle") > 0) * 1
+  terra::focal(x, w = w, fun = "max", na.rm = TRUE, ...)
+}
+
+## A species' 1/0 habitat raster on the LULC grid (NA where the LULC is NA).
+## `p` is the species' row of habitat_params.csv:
+##   habitat_raster -- path to a ready-made habitat raster (non-zero =
+##                     habitat); when set it replaces the class tables
+##   use_sdm        -- also require SDM >= `sdm_threshold` (the 1 km SDM,
+##                     resampled to the grid)
+##   water_buffer_m -- also require LULC water (class 4) within this many m
+## then habitat clumps (8-connected) under `min_patch_cells` are dropped.
+habitat_mask <- function(sp, rules, p, lulc, age, cover, sdm = NULL,
+                         sdm_threshold = NA_real_, min_patch_cells = 1, filename = "") {
+  if (!is.na(p$habitat_raster)) {
+    h <- rast(p$habitat_raster)
+    h <- if (same.crs(h, lulc)) terra::resample(h, lulc, method = "near") else project(h, lulc, method = "near")
+    hab <- terra::mask(ifel(!is.na(h) & h != 0, 1, 0), lulc)
+  } else {
+    hab <- terra::lapp(c(lulc, age, cover), fun = habitat_cells,
+                lulc_lk = habitat_lookup(rules$lulc, sp),
+                age_lk = habitat_lookup(rules$age, sp),
+                cover_lk = habitat_lookup(rules$cover, sp))
+  }
+  if (isTRUE(as.logical(p$use_sdm))) {
+    if (is.null(sdm) || is.na(sdm_threshold)) stop(sp, ": use_sdm is TRUE but there is no SDM / cut-off")
+    sdm_ok <- terra::resample(sdm >= sdm_threshold, lulc, method = "near")
+    hab <- ifel(!is.na(sdm_ok) & sdm_ok == 1, hab, 0)
+  }
+  if (!is.na(p$water_buffer_m)) {
+    near_water <- dilate_mask(ifel(lulc == 4, 1, 0), p$water_buffer_m)
+    hab <- hab * near_water
+  }
+  if (min_patch_cells > 1) {
+    ## terra::sieve() also fills small non-habitat holes; multiplying by the
+    ## unsieved mask puts those back, so it only removes small habitat clumps
+    hab <- hab * terra::sieve(hab, threshold = min_patch_cells, directions = 8)
+  }
+  terra::mask(hab, lulc, filename = filename, overwrite = TRUE,
+       datatype = "INT1U", gdal = "COMPRESS=DEFLATE")
+}
+
+## Habitat stepping-stone components. PA cells (`pa_r`, site_id per cell) are
+## added to the habitat mask -- PAs are the network's nodes whatever their
+## land cover -- the mask is grown by half of `gap_m`, and the 8-connected
+## patches of the result are labelled. Habitat/PA cells share a component
+## when a chain of habitat links them with no gap wider than about gap_m:
+## script 01's search radius applied cell to cell. The growth radius is
+## rounded to whole cells, so 01b also merges the components of every
+## direct (01) pair explicitly (merge_labels()). Returns list(components =
+## the label raster, NA outside the grown mask; gap_m = the gap the growth
+## actually bridges, 2 x the growth radius in whole cells).
+stepping_stone_components <- function(habitat, pa_r, gap_m, filename = "") {
+  grow_m <- round(gap_m / 2 / res(habitat)[1]) * res(habitat)[1]
+  nodes <- ifel(!is.na(pa_r), 1, habitat)
+  grown <- dilate_mask(nodes, grow_m)
+  comp <- terra::patches(grown, directions = 8, zeroAsNA = TRUE, filename = filename, overwrite = TRUE,
+                  datatype = "INT4U", gdal = "COMPRESS=DEFLATE")
+  list(components = comp, gap_m = 2 * grow_m)
+}
+
+## Merges component labels that `label_pairs` (two columns of labels) link:
+## each label becomes the smallest raster label in its merged group, so the
+## result still points at a component in the label raster.
+merge_labels <- function(labels, label_pairs) {
+  label_pairs <- label_pairs[complete.cases(label_pairs), , drop = FALSE]
+  label_pairs <- label_pairs[label_pairs[[1]] != label_pairs[[2]], , drop = FALSE]
+  if (nrow(label_pairs) == 0) return(labels)
+  g <- igraph::graph_from_data_frame(
+    data.frame(from = as.character(label_pairs[[1]]), to = as.character(label_pairs[[2]])),
+    directed = FALSE, vertices = data.frame(name = as.character(unique(c(labels, unlist(label_pairs))))))
+  grp <- igraph::components(g)$membership[as.character(labels)]
+  as.integer(ave(labels, grp, FUN = min))
+}
+
+## Each PA's component (tibble site_id, component). A PA whose own cells fall
+## in two components (a narrow neck wider than the growth) links them, so
+## those components are merged and a warning names the PA.
+pa_components <- function(components, pa_r) {
+  z <- terra::zonal(components, pa_r, fun = "min", na.rm = TRUE) |> setNames(c("site_id", "cmin")) |>
+    left_join(terra::zonal(components, pa_r, fun = "max", na.rm = TRUE) |> setNames(c("site_id", "cmax")),
+              by = "site_id")
+  split_pa <- z$site_id[z$cmin != z$cmax]
+  if (length(split_pa) > 0) {
+    warning("PA(s) ", paste(split_pa, collapse = ", "), " span two habitat components -- merged through the PA.")
+  }
+  tibble(site_id = z$site_id, component = merge_labels(as.integer(z$cmin), z[, c("cmin", "cmax")]))
+}
+
+## Candidate pairs for 02 within each component, without costing every
+## same-component pair: every direct pair (link_type "direct"), each PA's
+## `k` nearest same-component PAs, and the component's Euclidean (edge-to-
+## edge) MST so every component stays connected. k = NULL keeps every pair.
+thin_stepping_stone_pairs <- function(pairs, k = ss_k_nearest) {
+  if (is.null(k) || nrow(pairs) == 0) return(pairs)
+  pairs$pair_row <- seq_len(nrow(pairs))
+  ends <- bind_rows(pairs |> transmute(node = from, pair_row, euclidean_dist),
+                    pairs |> transmute(node = to, pair_row, euclidean_dist))
+  knn_rows <- ends |> group_by(node) |> slice_min(euclidean_dist, n = k, with_ties = FALSE) |> pull(pair_row)
+  g <- igraph::graph_from_data_frame(
+    pairs |> transmute(from = as.character(from), to = as.character(to), weight = euclidean_dist, pair_row),
+    directed = FALSE)
+  mst_rows <- igraph::E(igraph::mst(g))$pair_row
+  pairs |> filter(link_type == "direct" | pair_row %in% c(knn_rows, mst_rows)) |> dplyr::select(-pair_row)
+}
+
+## Runs of the pipeline (02-06, 08): one row per species and network.
+##   network "pa" -- the standard PA-only network (01), every species
+##   network "ss" -- habitat stepping stones (01b), species with a row in
+##                   habitat_params.csv
+## `run` names the run's files: the species code for "pa" (file names as
+## before), {species}_ss for "ss". `row` indexes `specieslist`, for the
+## species' own attributes (dispersal, SDM, resistance).
+species_runs <- function(specieslist, networks = c("pa", "ss")) {
+  ss_species <- read.csv(file.path(habitat_rules_dir, "habitat_params.csv"))$species
+  runs <- tibble(species = character(), network = character())
+  if ("pa" %in% networks) runs <- bind_rows(runs, tibble(species = specieslist$species, network = "pa"))
+  if ("ss" %in% networks) runs <- bind_rows(runs, tibble(species = intersect(specieslist$species, ss_species),
+                                                        network = "ss"))
+  runs |>
+    mutate(run = if_else(network == "ss", paste0(species, "_ss"), species),
+           row = match(species, specieslist$species)) |>
+    arrange(row, network)
+}
+
+## Closes diagonal "leaks" in a gap raster (1 = gap, 0 = habitat/PA, NA =
+## outside): terra::costDist() moves diagonally between two habitat cells
+## for free even when the two cells beside that move are gap cells, so a
+## road drawn as a diagonal staircase would cost nothing to cross. Each
+## such habitat cell (gap to its south and west with habitat to its
+## south-west, or gap to its south and east with habitat to its south-east)
+## becomes a gap cell, so crossing costs one cell (30 m). One focal pass
+## reads the five neighbours as bit flags.
+close_diagonal_gaps <- function(gap) {
+  w <- matrix(c(0, 0, 0,
+                2, 0, 4,
+                8, 1, 16), nrow = 3, byrow = TRUE)  # S = 1, W = 2, E = 4, SW = 8, SE = 16
+  code <- terra::focal(gap, w = w, fun = "sum", na.rm = TRUE)
+  codes <- 0:31
+  leak <- (bitwAnd(codes, 1) > 0) &
+    ((bitwAnd(codes, 2) > 0 & bitwAnd(codes, 8) == 0) | (bitwAnd(codes, 4) > 0 & bitwAnd(codes, 16) == 0))
+  is_leak <- terra::classify(code, cbind(codes, as.integer(leak)))
+  ifel(gap == 0 & is_leak == 1, 1, gap)
+}
+
+## The two rasters a stepping-stone ("ss") run of 02/04 works on, built from
+## 01b's outputs in `dir` and cached there (rebuilt when older than their
+## inputs):
+##   gap_cost    0 on habitat and PA cells, 1 on gap cells (after
+##               close_diagonal_gaps()), NA outside the species' habitat
+##               components. Its cost-distance between two PAs is G, the
+##               metres of gap crossed on the best route: link probability
+##               exp(-alpha * G), with habitat and PAs free to cross.
+##   resistance  the species' resistance raster, NA outside its components,
+##               so cost-distances (02) and LCPs (04) stay in the habitat chain.
+## The resistance raster is only written when `resistance_path` exists.
+## Returns list(gap_cost = path, resistance = path).
+stepping_stone_rasters <- function(sp, resistance_path = species_resistance_path(sp),
+                                   dir = stepping_stone_dir, overwrite = FALSE) {
+  comp_path <- file.path(dir, paste0(sp, "_components.tif"))
+  hab_path  <- file.path(dir, paste0(sp, "_habitat.tif"))
+  pa_path   <- file.path(dir, "pa_id_30m.tif")
+  for (f in c(comp_path, hab_path, pa_path)) if (!file.exists(f)) stop(sp, ": missing ", f, " -- run 01b first")
+  out <- list(gap_cost   = file.path(dir, paste0(sp, "_gap_cost.tif")),
+              resistance = file.path(dir, paste0(sp, "_resistance_ss.tif")))
+  stale <- function(f, inputs) overwrite || !file.exists(f) || file.mtime(f) < max(file.mtime(inputs))
+  comp <- rast(comp_path)
+  if (stale(out$gap_cost, c(comp_path, hab_path, pa_path))) {
+    message("  ", sp, ": building the gap-cost raster...")
+    gap <- ifel(rast(hab_path) == 1 | !is.na(rast(pa_path)), 0, 1)
+    terra::mask(close_diagonal_gaps(gap), comp, filename = out$gap_cost, overwrite = TRUE,
+                datatype = "INT1U", gdal = "COMPRESS=DEFLATE")
+  }
+  if (file.exists(resistance_path) && stale(out$resistance, c(comp_path, resistance_path))) {
+    message("  ", sp, ": masking the resistance raster to the habitat components...")
+    terra::mask(crop(rast(resistance_path), comp), comp, filename = out$resistance, overwrite = TRUE,
+                datatype = "INT4S", gdal = "COMPRESS=DEFLATE")
+  }
+  out
+}
+
+## 2. Cost-distance (02) #######################################################
 
 ## terra decides how much of a raster to keep resident in memory (vs.
 ## spilling to disk) by querying the NODE's total physical RAM -- on a
@@ -439,7 +444,7 @@ cost_distance_for_origin <- function(origin_id, buffer_mult = 1) {
 ## R/OS overhead so terra spills before the cgroup limit is actually hit.
 ## `memmax_gb` (optional) sets that per-worker cap explicitly instead --
 ## e.g. on a desktop, where one MAAM-sized crop can commit ~14 GB and a few
-## concurrent workers overcommit RAM (08 uses this locally).
+## concurrent workers overcommit RAM (07 uses this locally).
 setup_costdist_cluster <- function(ncores, memmax_gb = NA_real_) {
   new_cl <- parallel::makeCluster(ncores)
   parallel::clusterEvalQ(new_cl, {
@@ -471,7 +476,7 @@ estimate_origin_crop_cells <- function(origin_id, candidate_pairs, pa_patches, r
 
 ## Cost-distance for every candidate pair of one species. Origins whose
 ## estimated crop exceeds `big_origin_cells` go to the low-concurrency
-## `cl_big` cluster, the rest to `cl` (see 03's header). Returns
+## `cl_big` cluster, the rest to `cl` (see 02's header). Returns
 ## list(costs, timing, cl, cl_big) -- a cluster whose worker died is
 ## rebuilt, so the caller must keep the returned clusters.
 compute_cost_distances <- function(candidate_pairs, resistance_path, cl, cl_big,
@@ -558,7 +563,7 @@ compute_cost_distances <- function(candidate_pairs, resistance_path, cl, cl_big,
   list(costs = bind_rows(results), timing = bind_rows(timing_results), cl = cl, cl_big = cl_big)
 }
 
-## 5. MST (04) #################################################################
+## 3. MST (03) #################################################################
 
 ## Per-edge distribution stats for comparing species (written to
 ## mst_edge_stats.csv; mst_summary.csv keeps the network-level totals).
@@ -597,32 +602,68 @@ pa_area_lookup <- function(pa_patches) {
   setNames(pa_patches$area / 1e6, as.character(pa_patches$site_id))
 }
 
+## Land-only PA areas in km^2, named by site_id: each PA's area minus the
+## water cells inside it (lakes are ~8% of PA area). ProtConn's region area
+## is land only, so its PA areas have to be too. `water` is NA on land.
+pa_land_area_lookup <- function(pa_patches, water) {
+  n_water <- terra::extract(water, terra::vect(pa_patches), fun = function(x) sum(!is.na(x)), ID = FALSE)[[1]]
+  setNames(pmax(pa_patches$area / 1e6 - n_water * prod(res(water)) / 1e6, 0),
+           as.character(pa_patches$site_id))
+}
+
+## Land area (km^2) of a region polygon: its area minus the water cells in
+## it. `water` is NA on land and already masked to the region.
+region_land_area <- function(region_sf, water) {
+  (sum(as.numeric(st_area(region_sf))) - terra::global(water, "notNA")[[1]] * prod(res(water))) / 1e6
+}
+
+## Equivalent connected area of a PA graph (Saura et al. 2011):
+## ECA = sqrt(sum_ij a_i a_j p*_ij), where p*_ij is the most probable route
+## from i to j (the largest product of link probabilities over all paths; 0
+## between components; the i = j terms are a_i^2). `g` needs a
+## `dispersal_probability` edge attribute and vertex names that are site_ids
+## in `pa_area_km2`.
+graph_eca <- function(g, pa_area_km2) {
+  a <- unname(pa_area_km2[igraph::V(g)$name])
+  if (anyNA(a)) stop("graph_eca(): no PA area for some site_ids in the graph")
+  link_p <- igraph::E(g)$dispersal_probability
+  ## -log turns the product of probabilities along a path into a sum, so
+  ## shortest-path distances give p*_ij = exp(-D_ij)
+  D <- igraph::distances(g, weights = if (length(link_p) > 0) -log(link_p) else NA)
+  sqrt(sum(outer(a, a) * exp(-D)))  # exp(-Inf) = 0 between components
+}
+
+## ProtConn (Saura et al. 2017) = 100 * ECA / region land area, from land-only
+## PA areas (pa_land_area_lookup()). protconn_pct uses the full candidate graph,
+## protconn_mst_pct the same formula on the MST -- see 03's header for how they
+## differ. prot_pct, the % of the region protected, is the upper limit of both.
+protconn_stats <- function(candidate_g, mst_g, pa_land_km2, region_land_km2) {
+  tibble(
+    region_land_area_km2 = region_land_km2,
+    pa_land_area_km2     = sum(pa_land_km2),
+    prot_pct             = 100 * sum(pa_land_km2) / region_land_km2,
+    protconn_pct         = 100 * graph_eca(candidate_g, pa_land_km2) / region_land_km2,
+    protconn_mst_pct     = 100 * graph_eca(mst_g, pa_land_km2) / region_land_km2
+  )
+}
+
 ## Protected area held by an MST's network (one-row tibble):
 ##   largest_component_area_* -- PA area in the biggest connected component
 ##     (and its share of all PA area); < 1 only when the MST is a forest
 ##   isolated_pa_area_km2 -- area of PAs with no MST edge at all
-##   eca_* -- equivalent connected area (Saura et al. 2011):
-##     ECA = sqrt(sum_ij a_i a_j p*_ij), p*_ij = product of the link
-##     probabilities along the path from i to j (0 between components;
-##     the i = j terms are a_i^2). On a tree there is exactly one path per
+##   eca_* -- graph_eca() of the MST. On a tree there is exactly one path per
 ##     pair, so this is a lower bound on the candidate graph's ECA. Link
 ##     probability is the euclidean-distance kernel (same as link_prob), so
 ##     ECA responds to dispersal distance and PA sizes but barely to
-##     resistance. Its floor (no links at all) is sqrt(sum a_i^2), ~0.19 of
+##     resistance. Its floor (no links at all) is sqrt(sum a_i^2), ~0.20 of
 ##     total PA area for the 5 km^2 PA set -- read eca_frac against that,
 ##     not against 0.
-## `mst_g` needs a `dispersal_probability` edge attribute and vertex names
-## that are site_ids in `pa_area_km2` (from pa_area_lookup()).
+## `pa_area_km2` comes from pa_area_lookup().
 mst_area_stats <- function(mst_g, pa_area_km2) {
+  eca <- graph_eca(mst_g, pa_area_km2)
   a <- unname(pa_area_km2[igraph::V(mst_g)$name])
-  if (anyNA(a)) stop("mst_area_stats(): no PA area for some site_ids in the MST")
   total_area <- sum(a)
   comp_area <- tapply(a, igraph::components(mst_g)$membership, sum)
-  link_p <- igraph::E(mst_g)$dispersal_probability
-  ## -log turns the product of probabilities along a path into a sum, so
-  ## shortest-path distances give p*_ij = exp(-D_ij)
-  D <- igraph::distances(mst_g, weights = if (length(link_p) > 0) -log(link_p) else NA)
-  eca <- sqrt(sum(outer(a, a) * exp(-D)))  # exp(-Inf) = 0 between components
   tibble(
     total_pa_area_km2           = total_area,
     largest_component_area_km2  = max(comp_area),
@@ -639,15 +680,23 @@ mst_area_stats <- function(mst_g, pa_area_km2) {
 ## `site_ids` every PA node, `pa_area_km2` their areas (pa_area_lookup()).
 ## Returns list(graph, mst, edges, summary, edge_stats) -- `summary` is this
 ## species' mst_summary.csv row and `edge_stats` its mst_edge_stats.csv rows.
-build_mst <- function(pair_costs, site_ids, alpha, p_threshold, sp = "", pa_area_km2) {
+## `prob_dist` names the column the link probability is computed from:
+## euclidean_dist (default, the PA-only network) or gap_dist for a
+## stepping-stone run (metres of gap crossed, habitat and PAs free; 02).
+## `apply_cutoff` = FALSE keeps every pair whatever its probability -- for a
+## stepping-stone run, 01b already kept only pairs whose every gap is
+## within the kernel's search radius.
+build_mst <- function(pair_costs, site_ids, alpha, p_threshold, sp = "", pa_area_km2,
+                      prob_dist = "euclidean_dist", apply_cutoff = TRUE) {
   edges <- pair_costs %>%
-    filter(!is.na(cost_dist)) %>%
+    filter(!is.na(cost_dist), !is.na(.data[[prob_dist]])) %>%
     ## SHOULD WE USE THE CUTOFF FROM EUCL. DISTANCE? COST DIST DOESNT REALLY MAKE SENSE...CAN BE EITHER ONE
-    mutate(dispersal_probability = dispersal_probability(euclidean_dist, alpha)) %>%
-    filter(dispersal_probability >= p_threshold)
+    mutate(dispersal_probability = dispersal_probability(.data[[prob_dist]], alpha)) %>%
+    filter(!apply_cutoff | dispersal_probability >= p_threshold)
 
   g <- igraph::graph_from_data_frame(
-    edges %>% dplyr::select(from, to, weight = cost_dist, euclidean_dist, dispersal_probability),
+    edges %>% dplyr::select(from, to, weight = cost_dist, euclidean_dist, dispersal_probability,
+                            any_of(c("gap_dist", "link_type"))),
     directed = FALSE,
     vertices = site_ids
   )
@@ -705,7 +754,9 @@ build_mst <- function(pair_costs, site_ids, alpha, p_threshold, sp = "", pa_area
     describe_values(mst_edges$weight)                %>% mutate(metric = "edge_cost",           unit = "resistance x m"),
     describe_values(mst_edges$euclidean_dist)        %>% mutate(metric = "edge_euclidean_dist", unit = "m"),
     describe_values(detour_factor)                   %>% mutate(metric = "detour_factor",       unit = "cost / m"),
-    describe_values(mst_edges$dispersal_probability) %>% mutate(metric = "link_prob",           unit = "probability")
+    describe_values(mst_edges$dispersal_probability) %>% mutate(metric = "link_prob",           unit = "probability"),
+    if ("gap_dist" %in% names(mst_edges))
+      describe_values(mst_edges$gap_dist)            %>% mutate(metric = "edge_gap_dist",       unit = "m")
   ) %>%
     mutate(species = sp) %>%
     relocate(species, metric, unit)
@@ -713,10 +764,23 @@ build_mst <- function(pair_costs, site_ids, alpha, p_threshold, sp = "", pa_area
   list(graph = g, mst = mst_g, edges = mst_edges, summary = summary_row, edge_stats = edge_stats)
 }
 
+## build_mst() with the settings of a run's network (species_runs()): the
+## PA-only network ("pa") takes link probabilities from euclidean_dist and
+## applies the kernel cutoff; a stepping-stone run ("ss") takes them from
+## gap_dist with no cutoff. 03 and 08 both build their graphs through this.
+run_build_mst <- function(pair_costs, network, site_ids, alpha, p_threshold, sp = "", pa_area_km2) {
+  if (network == "ss") {
+    build_mst(pair_costs, site_ids, alpha, p_threshold, sp, pa_area_km2,
+              prob_dist = "gap_dist", apply_cutoff = FALSE)
+  } else {
+    build_mst(pair_costs, site_ids, alpha, p_threshold, sp, pa_area_km2)
+  }
+}
+
 ## MST edges as boundary-to-boundary (edge-to-edge) STRAIGHT lines: each
 ## runs between the nearest points on the two patches' actual boundaries
 ## (sf::st_nearest_points(), same endpoint method as trace_edge_lcp()).
-## Not the routed least-cost corridor -- that's 05's job.
+## Not the routed least-cost corridor -- that's 04's job.
 mst_edge_lines <- function(mst_edges, pa_patches) {
   edge_lines <- Map(function(from_id, to_id) {
     origin_poly <- pa_patches[as.character(pa_patches$site_id) == as.character(from_id), ]
@@ -730,8 +794,8 @@ mst_edge_lines <- function(mst_edges, pa_patches) {
   mst_lines
 }
 
-## 6. Least-cost-path corridors (05) ###########################################
-## See 05's header for why the transition surface is built per edge on a
+## 4. Least-cost-path corridors (04) ###########################################
+## See 04's header for why the transition surface is built per edge on a
 ## buffered, corridor-masked crop, and for the resistance -> conductance
 ## convention.
 
@@ -739,9 +803,9 @@ mst_edge_lines <- function(mst_edges, pa_patches) {
 ## buffered by `buffer_mult` x the edge's normal buffer. Returns NULL (never
 ## throws) if the crop, transition build, or path tracing fails -- safe to
 ## call from a parallel worker.
-attempt_edge_lcp <- function(from_xy, to_xy, resistance_path, buffer_mult) {
+attempt_edge_lcp <- function(from_xy, to_xy, resistance_path, buffer_mult, buffer_max_m = lcp_buffer_max_m) {
   edge_dist <- sqrt(sum((from_xy - to_xy)^2))
-  buffer_dist <- min(max(edge_dist * lcp_buffer_frac, lcp_buffer_min_m), lcp_buffer_max_m) * buffer_mult
+  buffer_dist <- min(max(edge_dist * lcp_buffer_frac, lcp_buffer_min_m), buffer_max_m) * buffer_mult
 
   edge_ext <- ext(
     min(from_xy[, 1], to_xy[, 1]) - buffer_dist,
@@ -779,7 +843,10 @@ attempt_edge_lcp <- function(from_xy, to_xy, resistance_path, buffer_mult) {
 ## Edge-to-edge (patch boundary to patch boundary): from_xy/to_xy are the
 ## geometrically nearest points between the two PA polygons' boundaries
 ## (sf::st_nearest_points()), not centroids. `pa_patches` is a free variable.
-trace_edge_lcp <- function(from_id, to_id, resistance_path) {
+## `buffer_max_m` caps the crop buffer (lcp_buffer_max_m; stepping-stone
+## runs use the wider lcp_buffer_max_m_ss, their links following habitat
+## chains tens of km long).
+trace_edge_lcp <- function(from_id, to_id, resistance_path, buffer_max_m = lcp_buffer_max_m) {
   origin_poly <- pa_patches[as.character(pa_patches$site_id) == from_id, ]
   dest_poly   <- pa_patches[as.character(pa_patches$site_id) == to_id, ]
 
@@ -789,21 +856,21 @@ trace_edge_lcp <- function(from_id, to_id, resistance_path) {
   from_xy <- nearest_coords[1, c("X", "Y"), drop = FALSE]
   to_xy   <- nearest_coords[2, c("X", "Y"), drop = FALSE]
 
-  result <- attempt_edge_lcp(from_xy, to_xy, resistance_path, buffer_mult = 1)
+  result <- attempt_edge_lcp(from_xy, to_xy, resistance_path, buffer_mult = 1, buffer_max_m = buffer_max_m)
   if (is.null(result)) {
-    result <- attempt_edge_lcp(from_xy, to_xy, resistance_path, buffer_mult = 2)
+    result <- attempt_edge_lcp(from_xy, to_xy, resistance_path, buffer_mult = 2, buffer_max_m = buffer_max_m)
   }
   result
 }
 
 ## Worker: one MST edge's full task -- trace it, then attach its edge
-## metadata. References `mst_edges` / `resistance_path` as free variables
-## (exported by trace_lcp_corridors()).
+## metadata. References `mst_edges` / `resistance_path` / `buffer_max_m` as
+## free variables (exported by trace_lcp_corridors()).
 lcp_worker <- function(j) {
   from_id <- as.character(mst_edges$from[j])
   to_id   <- as.character(mst_edges$to[j])
 
-  result <- trace_edge_lcp(from_id, to_id, resistance_path)
+  result <- trace_edge_lcp(from_id, to_id, resistance_path, buffer_max_m)
   if (is.null(result)) return(NULL)
 
   lcp_sf <- result$path
@@ -837,10 +904,11 @@ setup_lcp_cluster <- function(n_workers) {
 ## row of mst_edges (NULL where failed or not in edge_ids); keep the
 ## returned cluster.
 trace_lcp_corridors <- function(mst_edges, resistance_path, cl, n_workers,
-                                edge_ids = seq_len(nrow(mst_edges)), batch_size = 100, sp = "") {
+                                edge_ids = seq_len(nrow(mst_edges)), batch_size = 100, sp = "",
+                                buffer_max_m = lcp_buffer_max_m) {
   lcp_env <- environment()
-  ## `mst_edges` / `resistance_path` change every species -- re-export.
-  parallel::clusterExport(cl, varlist = c("mst_edges", "resistance_path"), envir = lcp_env)
+  ## `mst_edges` / `resistance_path` / `buffer_max_m` change every run -- re-export.
+  parallel::clusterExport(cl, varlist = c("mst_edges", "resistance_path", "buffer_max_m"), envir = lcp_env)
 
   n_edges <- nrow(mst_edges)
   edge_paths <- vector("list", n_edges)
@@ -859,7 +927,7 @@ trace_lcp_corridors <- function(mst_edges, resistance_path, cl, n_workers,
         ## setup_lcp_cluster() only exports the species-invariant objects --
         ## this species' mst_edges/resistance_path need re-exporting to
         ## the new cluster too, or the next batch fails the same way.
-        parallel::clusterExport(cl, varlist = c("mst_edges", "resistance_path"), envir = lcp_env)
+        parallel::clusterExport(cl, varlist = c("mst_edges", "resistance_path", "buffer_max_m"), envir = lcp_env)
         vector("list", length(b))
       }
     )
@@ -871,8 +939,8 @@ trace_lcp_corridors <- function(mst_edges, resistance_path, cl, n_workers,
   list(paths = edge_paths, cl = cl)
 }
 
-## 7. Corridor density (06) ####################################################
-## See 06's header for the SIGMA / SCALE / PARALLELIZATION design notes.
+## 5. Corridor density (05) ####################################################
+## See 05's header for the SIGMA / SCALE / PARALLELIZATION design notes.
 
 ## Worker: one MST edge's density contribution -- rebuild its geometry and
 ## this species' coarse grid from plain (serializable) values, rasterize +
@@ -915,7 +983,7 @@ setup_density_cluster <- function(n_workers) {
 ## Kernel-smoothed corridor density for one species' traced LCPs
 ## (`corridors`, sf), written to `out_path`. Sigma = corridor_sigma(dispersal_km),
 ## on the species' own grid (~sigma / cells_per_sigma, snapped to a multiple
-## of 30 m, but never coarser than common_res_m = the SDMs' 1 km, so the 07
+## of 30 m, but never coarser than common_res_m = the SDMs' 1 km, so the 06
 ## overlay keeps the SDM's detail). Each edge is rasterized + smoothed on its own crop in
 ## parallel, then combined with mosaic(fun = "sum") -- valid because
 ## Gaussian smoothing is linear. Returns list(path, cl): path is NULL if no
@@ -1004,14 +1072,14 @@ corridor_density <- function(corridors, dispersal_km, cl, n_workers, out_path,
 ## Resample a raster onto the shared `common_res_m` grid over the full
 ## modelling extent (1 km = the SDMs' native resolution) -- averaging when
 ## downsampling (raster finer than the grid), bilinear when upsampling.
-## Used for the multi-species map (06) and for comparing sensitivity runs.
+## Used for the multi-species map (05) and for comparing sensitivity runs.
 to_common_grid <- function(r, res_m = common_res_m) {
   common_grid <- rast(ext(template_raster), resolution = res_m, crs = crs(template_raster))
   resample_method <- if (xres(r) <= res_m) "average" else "bilinear"
   resample(r, common_grid, method = resample_method)
 }
 
-## 8. SDM overlap (07) ##########################################################
+## 6. SDM overlap (06) ##########################################################
 
 rescale_raster <- function(r) {
   mm <- minmax(r)
@@ -1041,7 +1109,7 @@ sdm_overlap <- function(corridor, sdm_path, quantile_cutoff) {
   rescale_raster(overlap)
 }
 
-## 9. Sensitivity analysis (08/09) #############################################
+## 7. Sensitivity analysis (07) #############################################
 
 ## Comparisons of a sensitivity scenario with production. All return
 ## similarities in [0, 1] (1 = identical), so 1 - value is the change.
@@ -1132,4 +1200,317 @@ compare_surfaces <- function(r_a, r_b, top_frac = 0.1) {
     schoener_d  = 1 - 0.5 * sum(abs(a / sum(a) - b / sum(b))),
     top_jaccard = length(intersect(ta, tb)) / length(union(ta, tb))
   )
+}
+
+## 8. Link prioritization (08) #################################################
+## See 08's header for the framework (importance x habitat support) and its
+## literature basis.
+
+## Network-level importance of each MST link, one row per MST edge (`key` =
+## mst_edge_keys(), so from/to order doesn't matter):
+##   betweenness -- PA pairs whose only MST route uses the link. On a tree
+##     this is n1 x n2, the PAs on either side: structure only, no areas.
+##   dprotconn_pp -- drop in the MST's ProtConn (percentage points of the
+##     region's land) when the link is removed: the area- and probability-
+##     weighted flow with no other MST route (the PC connector fraction;
+##     Saura & Rubio 2010). deca_pct is the same drop as a % of the MST's ECA.
+##   dprotconn_candidate_pp -- the same drop on the full candidate graph,
+##     where other links can take over: ~0 = replaceable, > 0 = no
+##     substitute (irreplaceability; Rubio et al. 2012). The slow part --
+##     pass candidate_g = NULL to skip it (NA); classify_links() doesn't
+##     use it.
+link_importance <- function(mst_g, candidate_g, pa_land_km2, region_land_km2) {
+  mst_edges <- igraph::as_data_frame(mst_g, what = "edges") %>% as_tibble()
+  if (nrow(mst_edges) == 0) return(NULL)
+  pp <- function(eca_drop) 100 * pmax(eca_drop, 0) / region_land_km2
+
+  eca_mst <- graph_eca(mst_g, pa_land_km2)
+  eca_mst_minus <- vapply(seq_len(igraph::ecount(mst_g)), function(e)
+    graph_eca(igraph::delete_edges(mst_g, e), pa_land_km2), numeric(1))
+
+  ## A candidate link carries best routes only if it is itself the best
+  ## route between its own two PAs (sub-paths of best routes are best
+  ## routes) -- otherwise removing it changes nothing, so skip the recompute.
+  from <- as.character(mst_edges$from)
+  to <- as.character(mst_edges$to)
+  if (is.null(candidate_g)) {
+    eca_cand <- eca_cand_minus <- NA_real_
+  } else {
+    eca_cand <- graph_eca(candidate_g, pa_land_km2)
+    D <- igraph::distances(candidate_g, weights = -log(igraph::E(candidate_g)$dispersal_probability))
+    on_best_route <- -log(mst_edges$dispersal_probability) <= D[cbind(from, to)] + 1e-9
+    cand_ids <- igraph::get_edge_ids(candidate_g, data.frame(from, to), directed = FALSE, error = FALSE)
+    eca_cand_minus <- rep(eca_cand, nrow(mst_edges))
+    for (k in which(on_best_route & cand_ids > 0)) {
+      eca_cand_minus[k] <- graph_eca(igraph::delete_edges(candidate_g, cand_ids[k]), pa_land_km2)
+    }
+  }
+
+  tibble(
+    key                    = mst_edge_keys(mst_edges),
+    from                   = from,
+    to                     = to,
+    cost_dist              = mst_edges$weight,
+    euclidean_dist         = mst_edges$euclidean_dist,
+    dispersal_probability  = mst_edges$dispersal_probability,
+    betweenness            = igraph::edge_betweenness(mst_g, directed = FALSE, weights = NA),
+    dprotconn_pp           = pp(eca_mst - eca_mst_minus),
+    deca_pct               = 100 * pmax(eca_mst - eca_mst_minus, 0) / eca_mst,
+    dprotconn_candidate_pp = pp(eca_cand - eca_cand_minus)
+  )
+}
+
+## Restoration gain of each MST link (stepping-stone runs, 08): the rise in
+## the MST's ProtConn (percentage points of the region's land) if the
+## link's gaps were restored -- its probability set to 1, as if its habitat
+## chain were continuous. One graph_eca() per link, like link_importance().
+link_restoration_gain <- function(mst_g, pa_land_km2, region_land_km2) {
+  eca_mst <- graph_eca(mst_g, pa_land_km2)
+  n_links <- igraph::ecount(mst_g)
+  gain <- vapply(seq_len(n_links), function(e) {
+    g <- mst_g
+    igraph::E(g)$dispersal_probability[e] <- 1
+    graph_eca(g, pa_land_km2) - eca_mst
+  }, numeric(1))
+  tibble(key = mst_edge_keys(igraph::as_data_frame(mst_g, what = "edges")),
+         dprotconn_restore_pp = 100 * pmax(gain, 0) / region_land_km2)
+}
+
+## Regional PA networks (Barnett & Belote 2021): communities of the candidate
+## graph -- PAs more strongly linked to each other than to the rest -- by
+## Louvain modularity, links weighted by dispersal probability. Returns
+## community ids named by site_id (an isolated PA is its own community).
+## Louvain is randomised: `seed` fixes the result.
+regional_networks <- function(candidate_g, seed = 1) {
+  set.seed(seed)
+  cl <- igraph::cluster_louvain(candidate_g, weights = igraph::E(candidate_g)$dispersal_probability)
+  setNames(as.integer(igraph::membership(cl)), igraph::V(candidate_g)$name)
+}
+
+## Critical links of one MST, four ways -- one row per row of `links`
+## (needs key, from, to, betweenness and dprotconn_pp from link_importance()):
+##   pas_cut_off, share_cut_off -- PAs the link's loss would cut off from
+##     the rest of its tree (the smaller side), and that as a share of all
+##     PAs in the network (not of the link's own tree, which would make a
+##     link in a separate 2-PA tree cut off 50%). On a tree, unweighted edge
+##     betweenness = n1 x n2 with n1 + n2 = the tree's PAs, so the smaller
+##     side follows from it. 08 counts links with share_cut_off >= each of
+##     pa_cut_off_shares.
+##   eb_community_from/_to, eb_critical -- edge-betweenness (Girvan-Newman) communities of the
+##     MST (igraph::cluster_edge_betweenness; Barnett & Belote 2021's
+##     regional networks); critical = the link joins two communities.
+##     Unweighted: the MST's `weight` is cost distance, which modularity
+##     would read as tie strength. On a tree, modularity splits the PAs into
+##     about sqrt(n) communities (~22 for 492 PAs) whatever the species, so
+##     this count reflects network size more than the species, and it uses
+##     only the number of PAs on each side (no areas or probabilities).
+##   no_alternative -- no other route between the link's two PAs in the
+##     candidate graph (the link is a bridge of it): losing it splits the
+##     species' network even with every candidate link available. Which
+##     links are candidates depends on kernel_p_threshold.
+##   dprotconn_cum_share, critical_flow -- with links ranked by dprotconn_pp,
+##     the share of the summed dprotconn_pp held by this link and every
+##     higher-ranked one; critical_flow = among the fewest links holding
+##     `flow_share` of it (ties at the cut-off broken by table order).
+critical_links <- function(links, mst_g, candidate_g, flow_share = critical_flow_share) {
+  eb <- igraph::cluster_edge_betweenness(mst_g, weights = NA, directed = FALSE)
+  eb <- setNames(as.integer(igraph::membership(eb)), igraph::V(mst_g)$name)
+  cand_edges <- igraph::as_data_frame(candidate_g, what = "edges")
+  bridge_keys <- mst_edge_keys(cand_edges[as.integer(igraph::bridges(candidate_g)), , drop = FALSE])
+
+  ord <- order(links$dprotconn_pp, decreasing = TRUE)
+  total <- sum(links$dprotconn_pp)
+  cum_share <- rep(NA_real_, nrow(links))
+  critical_flow <- rep(FALSE, nrow(links))
+  if (total > 0) {
+    cum_share[ord] <- cumsum(links$dprotconn_pp[ord]) / total
+    n_flow <- which(cum_share[ord] >= flow_share - 1e-12)[1]
+    critical_flow[ord[seq_len(n_flow)]] <- TRUE
+  }
+
+  comp <- igraph::components(mst_g)
+  n_tree <- unname(comp$csize[comp$membership[as.character(links$from)]])
+  pas_cut_off <- round((n_tree - sqrt(pmax(n_tree^2 - 4 * links$betweenness, 0))) / 2)
+
+  tibble(pas_cut_off         = pas_cut_off,
+         share_cut_off       = pas_cut_off / igraph::vcount(mst_g),
+         eb_community_from   = unname(eb[as.character(links$from)]),
+         eb_community_to     = unname(eb[as.character(links$to)]),
+         eb_critical         = eb_community_from != eb_community_to,
+         no_alternative      = links$key %in% bridge_keys,
+         dprotconn_cum_share = cum_share,
+         critical_flow       = critical_flow)
+}
+
+## 1/NA mask of the region's land -- the ProtConn region: the modelling
+## extent minus water -- on a `res_m` grid, used as the reference area for
+## the habitat statistics. A cell is land when its centre is (`water` is NA
+## on land).
+region_land_mask <- function(extent_v, water, res_m = common_res_m) {
+  grid <- rast(ext(extent_v), resolution = res_m, crs = crs(water))
+  in_region <- cells(rasterize(extent_v, grid))
+  centres <- vect(xyFromCell(grid, in_region), crs = crs(water))
+  is_water <- !is.na(terra::extract(water, centres, ID = FALSE)[[1]])
+  mask <- init(grid, NA_real_)
+  mask[in_region[!is_water]] <- 1
+  mask
+}
+
+## A species' SDM cut-off between suitable and unsuitable, from the SDM's
+## values across the region's land: rule "mean" = mean predicted value
+## (Liu et al. 2005), "median", or a number used as is.
+sdm_cutoff <- function(region_values, rule = sdm_threshold_rule) {
+  if (is.numeric(rule)) return(rule)
+  switch(rule,
+         mean   = mean(region_values, na.rm = TRUE),
+         median = median(region_values, na.rm = TRUE),
+         stop("sdm_cutoff(): unknown rule '", rule, "'"))
+}
+
+## SDM values at regular points along each traced LCP (`lcp`, from 04),
+## about `spacing_m` apart, in path order: one row per point, with its share
+## of the path's length (step_km).
+sample_link_sdm <- function(lcp, sdm, spacing_m = link_sample_spacing_m) {
+  lengths_m <- as.numeric(st_length(lcp))
+  n <- pmax(2, ceiling(lengths_m / spacing_m))
+  pts <- st_sf(link = seq_len(nrow(lcp)), geometry = st_line_sample(lcp, n = n, type = "regular")) %>%
+    st_cast("POINT", warn = FALSE)
+  xy <- st_coordinates(pts)
+  edges <- tibble(from = as.character(lcp$from), to = as.character(lcp$to))
+  tibble(
+    key     = mst_edge_keys(edges)[pts$link],
+    x       = xy[, "X"],
+    y       = xy[, "Y"],
+    step_km = (lengths_m / n)[pts$link] / 1000,
+    sdm     = terra::extract(sdm, xy)[, 1]
+  )
+}
+
+## Length of the longest run of TRUE in `x` (NA counts as FALSE).
+longest_run <- function(x) {
+  x[is.na(x)] <- FALSE
+  r <- rle(x)
+  if (any(r$values)) max(r$lengths[r$values]) else 0L
+}
+
+## Habitat support of each link from its sample_link_sdm() points, against
+## SDM cut-off `threshold`, one row per link:
+##   length_km, mean_sdm -- path length; mean SDM along it (length-weighted)
+##   share_suitable -- share of path length with SDM >= threshold
+##   longest_gap_km -- longest continuous stretch below the threshold
+##   gap_ratio -- longest_gap_km / the species' median dispersal distance
+## classify_links() calls a link supported when gap_ratio <= gap_ratio_max
+## (Beier et al. 2008).
+link_habitat_support <- function(samples, threshold, dispersal_km) {
+  samples %>%
+    group_by(key) %>%
+    summarise(length_km      = sum(step_km),
+              mean_sdm       = mean(sdm, na.rm = TRUE),
+              share_suitable = mean(sdm >= threshold, na.rm = TRUE),
+              longest_gap_km = longest_run(sdm < threshold) * first(step_km),
+              .groups = "drop") %>%
+    mutate(gap_ratio = longest_gap_km / dispersal_km)
+}
+
+## Importance x habitat-support classes (a precedence matrix; e.g. Xiao et
+## al. 2020). High importance = top `top_frac` of links by dprotconn_pp, or
+## inter-regional and in the top `bridge_frac` (a bridge carrying almost no
+## flow is not a priority just for being a bridge; bridge_frac = 1 keeps
+## every bridge); supported = gap_ratio <= gap_max. Needs
+## link_importance() columns, inter_regional and gap_ratio (NA = no SDM, or
+## no traced LCP). importance_decile: 1 = the top 10% by dprotconn_pp.
+## core = a priority link in the top `core_frac` (priority_tier "Core";
+## other priority links are "Secondary").
+link_classes <- c("A. Priority - protect", "B. Priority - restore",
+                  "C. Supporting", "D. Lower importance, habitat gap",
+                  "Priority (no habitat data)", "Lower importance (no habitat data)")
+priority_tiers <- c("Core", "Secondary", "Not priority")
+classify_links <- function(links, top_frac = priority_top_frac, gap_max = gap_ratio_max,
+                           bridge_frac = bridge_top_frac, core_frac = core_top_frac) {
+  n_top <- ceiling(top_frac * nrow(links))
+  n_bridge <- ceiling(bridge_frac * nrow(links))
+  n_core <- ceiling(core_frac * nrow(links))
+  links %>%
+    mutate(importance_rank   = rank(-dprotconn_pp, ties.method = "min"),
+           importance_decile = pmin(10L, as.integer(ceiling(10 * importance_rank / n()))),
+           high_importance   = importance_rank <= n_top | (inter_regional & importance_rank <= n_bridge),
+           core              = high_importance & importance_rank <= n_core,
+           priority_tier     = factor(case_when(core ~ priority_tiers[1],
+                                                high_importance ~ priority_tiers[2],
+                                                TRUE ~ priority_tiers[3]), levels = priority_tiers),
+           supported         = gap_ratio <= gap_max,
+           class = factor(case_when(
+             is.na(supported) & high_importance ~ link_classes[5],
+             is.na(supported)                   ~ link_classes[6],
+             high_importance & supported        ~ link_classes[1],
+             high_importance                    ~ link_classes[2],
+             supported                          ~ link_classes[3],
+             TRUE                               ~ link_classes[4]), levels = link_classes))
+}
+
+## 08's priority classes for one MST, without the slow irreplaceability
+## term -- used by 09 on the sensitivity scenarios' MSTs: importance,
+## regional networks of `candidate_g`, habitat support from `samples`
+## (sample_link_sdm() points; links with none get NA, i.e. importance
+## classes only), classify_links() with the setup_script.R settings.
+prioritize_mst <- function(mst_g, candidate_g, pa_land_km2, region_land_km2,
+                           samples = NULL, threshold = NA_real_, dispersal_km = NA_real_,
+                           seed = louvain_seed) {
+  links <- link_importance(mst_g, NULL, pa_land_km2, region_land_km2)
+  if (is.null(links)) return(NULL)
+  regions <- regional_networks(candidate_g, seed)
+  support <- if (is.null(samples)) tibble(key = character(), gap_ratio = numeric())
+             else link_habitat_support(samples, threshold, dispersal_km)
+  links %>%
+    mutate(inter_regional = regions[from] != regions[to]) %>%
+    left_join(support, by = "key") %>%
+    classify_links()
+}
+
+## The MST's ProtConn (%) with the links in `drop_keys` (mst_edge_keys())
+## removed.
+protconn_without <- function(mst_g, drop_keys, pa_land_km2, region_land_km2) {
+  keys <- mst_edge_keys(igraph::as_data_frame(mst_g, what = "edges"))
+  100 * graph_eca(igraph::delete_edges(mst_g, which(keys %in% drop_keys)), pa_land_km2) / region_land_km2
+}
+
+## Continuous Boyce index (Hirzel et al. 2006) with the corridors as the
+## "presences": for moving windows across the background's SDM range,
+## P/E = share of corridor values in the window / share of background
+## (region) values. The index is the Spearman correlation of P/E with the
+## window's SDM value: -1 to 1, > 0 = corridors increasingly favour higher
+## suitability, ~0 = no relation. Returns list(index, curve).
+boyce_index <- function(presence, background, n_windows = 101, window_frac = 0.1) {
+  presence <- presence[!is.na(presence)]
+  background <- background[!is.na(background)]
+  if (length(presence) == 0) return(list(index = NA_real_, curve = NULL))
+  w <- diff(range(background)) * window_frac
+  centres <- seq(min(background) + w / 2, max(background) - w / 2, length.out = n_windows)
+  pe <- vapply(centres, function(cn) {
+    e <- mean(abs(background - cn) <= w / 2)
+    if (e == 0) NA_real_ else mean(abs(presence - cn) <= w / 2) / e
+  }, numeric(1))
+  ok <- !is.na(pe)
+  list(index = if (sum(ok) > 2 && sd(pe[ok]) > 0) cor(centres[ok], pe[ok], method = "spearman") else NA_real_,
+       curve = tibble(sdm = centres, pe = pe))
+}
+
+## Spatially constrained null for the mean SDM value along the corridors:
+## the whole set of corridor points (`xy`) is translated by a random shift
+## of up to `max_shift_m` in x and y, which keeps the corridors' shape and
+## spatial autocorrelation but breaks their placement relative to habitat
+## (cf. torus-translation tests). Shifted points off the region's land
+## (`land_mask`) are dropped; shifts keeping < half of them are redrawn.
+## Returns `n_null` null means (fewer if too many shifts fail).
+shift_null_means <- function(xy, sdm, land_mask, n_null = 199, max_shift_m = 1e5) {
+  out <- numeric(0)
+  tries <- 0
+  while (length(out) < n_null && tries < 20 * n_null) {
+    tries <- tries + 1
+    p <- sweep(xy, 2, runif(2, -max_shift_m, max_shift_m), "+")
+    on_land <- !is.na(terra::extract(land_mask, p)[, 1])
+    if (mean(on_land) < 0.5) next
+    out <- c(out, mean(terra::extract(sdm, p[on_land, , drop = FALSE])[, 1], na.rm = TRUE))
+  }
+  out
 }

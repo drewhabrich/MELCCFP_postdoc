@@ -1,5 +1,5 @@
 ## ------------------------------- ##
-## Script name: 06-corridor_density
+## Script name: 05-corridor_density
 ##
 ## Purpose of script: Build a kernel-smoothed corridor density surface per
 # species -- each pixel's value is (after smoothing) roughly "km of
@@ -18,10 +18,10 @@
 # species' broader potential-movement footprint around its traced least-
 # cost paths, not just the paths themselves. Ranges from a 60 m floor
 # (near-sessile species) to ~144 km (species with dispersal_km >= 100,
-# which are all treated as 100 km, matching `sparsify_dispersal_km` in
-# script 01). See corridor_sigma() for the exact formula.
+# which are all treated as 100 km). See corridor_sigma() for the exact
+# formula.
 #
-# Steps per edge (an MST edge's traced LCP corridor from script 05):
+# Steps per edge (an MST edge's traced LCP corridor from script 04):
 #   1. terra::rasterizeGeom(fun="length") -- total corridor length
 #      falling within each cell, in km
 #   2. divide by cell area (km^2) to get a RAW, unsmoothed density
@@ -43,14 +43,14 @@
 # before the convolution rather than computed and thrown away. The grid
 # is never coarser than common_res_m (1 km, the SDMs' resolution), so
 # wide-ranging species (sigma > ~10 km) are all smoothed on the common
-# 1 km grid and script 07's overlay keeps the SDM's full detail -- e.g.
+# 1 km grid and script 06's overlay keeps the SDM's full detail -- e.g.
 # ASFL's sigma ~144 km would otherwise give ~14 km cells. Measured cost
 # at 1 km: ~1.4 s for ASFL's largest edge crop. A corridor network that only
 # occupies a small corner of the full extent still wastes time/disk if
 # processed at the whole-species scale, though -- a species' MST edges can
 # be scattered across most of the study area even though each individual
 # edge is short, so the union bounding box of all of a species' edges is
-# still close to the full extent. So, like script 05, this crops per EDGE:
+# still close to the full extent. So, like script 04, this crops per EDGE:
 # each edge's own bounding box on the species' coarse grid, padded by
 # 3 x sigma (the padding matters specifically for the Gaussian focal
 # smoothing, which needs real neighboring cells out to a few sigma to
@@ -70,12 +70,12 @@
 # per cell, where k is the kernel's cell-radius).
 #
 # PARALLELIZATION: edges are traced in parallel across CPU cores, the same
-# PSOCK-cluster pattern used in scripts 03 and 05 (base R's `parallel`
+# PSOCK-cluster pattern used in scripts 02 and 04 (base R's `parallel`
 # package -- ships with R, no install needed), since each edge's
 # rasterize+smooth is independent of every other. Two terra-specific
-# wrinkles this raises, beyond what 03/05 already had to handle:
+# wrinkles this raises, beyond what 02/04 already had to handle:
 #   - A SpatRaster can't be exported to a worker any more than a loaded
-#     resistance raster could in 03/05 -- it wraps a C++ pointer, not
+#     resistance raster could in 02/04 -- it wraps a C++ pointer, not
 #     serializable data. Each species' coarse grid is described instead by
 #     plain extent/resolution/CRS values (ordinary numbers and a string),
 #     exported fresh whenever the grid resolution changes (i.e. every
@@ -83,7 +83,7 @@
 #     specific), and each worker rebuilds the SpatRaster from those inside
 #     edge_density_worker() itself.
 #   - A `SpatRaster` (or `SpatVector`) can't be *returned* from a worker
-#     either, for the same reason -- unlike script 05's edges, which
+#     either, for the same reason -- unlike script 04's edges, which
 #     return `sf` objects (sf stores geometry as plain serializable data,
 #     not a live C++ pointer, so that direction was never a problem there).
 #     So each worker writes its edge's small smoothed raster to a temp
@@ -111,13 +111,16 @@ species_subset <- c("MAAM", "ASFL", "DOOR", "DRPI", "AQCH")  # e.g. NULL for all
 
 overwrite <- TRUE  # set TRUE to force recomputation of species already done
 
-## reads script 05's corridor_dir, writes density_dir (both set in setup_script.R)
+## reads script 04's corridor_dir, writes density_dir (both set in setup_script.R)
 if (!dir.exists(density_dir)) dir.create(density_dir)
 
 specieslist <- readxl::read_excel(here(tabular_dir, "specieslist.xlsx"))
 if (!is.null(species_subset)) {
   specieslist <- specieslist %>% filter(species %in% species_subset)
 }
+## Networks to run (species_runs()): "pa" = PA-only, "ss" = habitat stepping stones
+networks <- c("pa", "ss")
+runs <- species_runs(specieslist, networks)
 
 ## How many edges to hand to the cluster per parLapplyLB() call.
 edge_batch_size <- 50
@@ -134,8 +137,9 @@ density_rasters <- list()
 
 tryCatch({
 
-  for (i in seq_len(nrow(specieslist))) {
-    sp <- specieslist$species[i]
+  for (r in seq_len(nrow(runs))) {
+    sp <- runs$run[r]     # the run: species code, or {species}_ss (stepping stones)
+    i <- runs$row[r]     # its species' row of specieslist
     out_path <- file.path(density_dir, paste0(sp, "_corridor_density.tif"))
 
     if (file.exists(out_path) && !overwrite) {
@@ -146,7 +150,7 @@ tryCatch({
 
     corridors_path <- file.path(corridor_dir, paste0(sp, "_lcp_corridors.gpkg"))
     if (!file.exists(corridors_path)) {
-      warning(sp, ": missing ", corridors_path, " -- run script 05 first. Skipping.")
+      warning(sp, ": missing ", corridors_path, " -- run script 04 first. Skipping.")
       next
     }
 
@@ -176,13 +180,16 @@ tryCatch({
 ## dispersal-scaled grid (see SIGMA/SCALE notes above), so resolutions
 ## differ across species and have to be reconciled onto one common grid
 ## before combining -- to_common_grid() (1 km = common_res_m, matching the
-## SDM's native resolution; see script 07/00) averages species whose own
+## SDM's native resolution; see script 06/00) averages species whose own
 ## grid is finer than 1 km (species capped at 1 km are already on it).
 ## Each species is then normalized to
 ## [0,1] by its own max (so no single species' raw density scale
 ## dominates) before summing via mosaic(), since species still differ in
 ## extent (each cropped to just its own corridors).
 density_rasters <- density_rasters[!vapply(density_rasters, is.null, logical(1))]
+## PA-only runs only: stepping-stone corridors (multi-generation habitat
+## chains) are a different currency from the other species' corridors
+density_rasters <- density_rasters[names(density_rasters) %in% runs$run[runs$network == "pa"]]
 
 if (length(density_rasters) > 0) {
   normalized <- lapply(density_rasters, function(r) {

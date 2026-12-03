@@ -1,14 +1,14 @@
 ## ------------------------------- ##
-## Script name: 05-LCP_corridors
+## Script name: 04-LCP_corridors
 ##
 ## Purpose of script: Trace the actual least-cost path (LCP) corridor for each MST
 # edge, using that species' combined resistance raster -- NOT a straight
 # line between PAs, but the routed path a disperser would actually take
 # through the landscape. All of one species' valid edge paths are merged
-# into a single vector layer, which is what script 06 reads.
+# into a single vector layer, which is what script 05 reads.
 #
 # Uses gdistance (already a dependency of this project -- see
-# setup_script.R -- and, per the comment in 03-costdistance_calculation.R,
+# setup_script.R -- and, per the comment in 02-costdistance_calculation.R,
 # the approach WY's earlier prototype used for cost-distance too). Edges
 # are traced in parallel across CPU cores (base R's `parallel` package --
 # ships with R, no install needed) since gdistance::transition() is the
@@ -19,7 +19,7 @@
 #
 # Saves one gpkg per species (one LINESTRING feature per successfully
 # traced MST edge, all in one merged layer) to:
-#   Intermediate/05_lcp_corridors/{species}_lcp_corridors.gpkg
+#   Intermediate/04_lcp_corridors/{species}_lcp_corridors.gpkg
 ##
 ## Author: Andrew Habrich
 ##
@@ -28,7 +28,7 @@
 # gdistance::transition() builds an explicit cell-adjacency graph over
 # whatever raster you give it. The full modelling-extent resistance raster
 # is ~45,700 x 24,600 cells at 30 m -- over a billion cells -- which is not
-# feasible to build one graph over (this is why script 03 uses
+# feasible to build one graph over (this is why script 02 uses
 # terra::costDist() instead, which flood-fills directly on the raster
 # without materializing that graph). So for each MST edge, this script
 # crops the resistance raster to a small buffered bounding box around just
@@ -102,6 +102,11 @@ specieslist <- readxl::read_excel(here(tabular_dir, "specieslist.xlsx"))
 if (!is.null(species_subset)) {
   specieslist <- specieslist %>% filter(species %in% species_subset)
 }
+## Networks to run (species_runs()). Stepping-stone runs ("ss") trace on the
+## resistance masked to the species' habitat components (so each path stays
+## in its habitat chain), with the wider crop cap lcp_buffer_max_m_ss.
+networks <- c("pa", "ss")
+runs <- species_runs(specieslist, networks)
 
 ## pa_patches: sf POLYGON object of protected areas -- loaded as sf (not
 ## terra::vect) specifically because sf objects serialize cleanly to
@@ -117,30 +122,34 @@ cl <- setup_lcp_cluster(n_cores)
 
 tryCatch({
 
-  for (i in seq_len(nrow(specieslist))) {
-    sp <- specieslist$species[i]
-    out_path <- file.path(corridor_dir, paste0(sp, "_lcp_corridors.gpkg"))
+  for (r in seq_len(nrow(runs))) {
+    sp <- runs$species[r]
+    run <- runs$run[r]
+    is_ss <- runs$network[r] == "ss"
+    out_path <- file.path(corridor_dir, paste0(run, "_lcp_corridors.gpkg"))
 
     if (file.exists(out_path) && !overwrite) {
-      message(sp, ": ", out_path, " already exists -- skipping (set overwrite <- TRUE to redo).")
+      message(run, ": ", out_path, " already exists -- skipping (set overwrite <- TRUE to redo).")
       next
     }
 
-    edges_path <- here(mst_dir, paste0(sp, "_mst_edges.csv"))
+    edges_path <- here(mst_dir, paste0(run, "_mst_edges.csv"))
     if (!file.exists(edges_path)) {
-      warning(sp, ": missing ", edges_path, " -- run script 04 first. Skipping.")
+      warning(run, ": missing ", edges_path, " -- run script 03 first. Skipping.")
       next
     }
     mst_edges <- read_csv(edges_path, show_col_types = FALSE)
 
-    resistance_path <- here(resistance_dir, paste0(sp, "_res.tif"))
+    resistance_path <- if (is_ss) stepping_stone_rasters(sp)$resistance else species_resistance_path(sp)
     if (!file.exists(resistance_path)) {
-      warning(sp, ": missing ", resistance_path, " -- run script 02 first. Skipping.")
+      warning(run, ": missing ", resistance_path, " -- run Preprocessing/6-resistance-raster.R",
+              if (is_ss) " and 02" else "", " first. Skipping.")
       next
     }
+    buffer_max_m <- if (is_ss) lcp_buffer_max_m_ss else lcp_buffer_max_m
 
     n_edges <- nrow(mst_edges)
-    message("Tracing LCP corridors for: ", sp, " (", n_edges, " MST edge(s), ", n_cores, " worker(s))")
+    message("Tracing LCP corridors for: ", run, " (", n_edges, " MST edge(s), ", n_cores, " worker(s))")
 
     edge_paths <- vector("list", n_edges)
     remaining <- seq_len(n_edges)
@@ -150,7 +159,7 @@ tryCatch({
     if (!sanity_check_done && n_edges > 0) {
       from_id_1 <- as.character(mst_edges$from[1])
       to_id_1   <- as.character(mst_edges$to[1])
-      result <- trace_edge_lcp(from_id_1, to_id_1, resistance_path)
+      result <- trace_edge_lcp(from_id_1, to_id_1, resistance_path, buffer_max_m)
       remaining <- remaining[-1]
 
       if (!is.null(result)) {
@@ -161,13 +170,13 @@ tryCatch({
         lcp_sf$dispersal_probability <- mst_edges$dispersal_probability[1]
         edge_paths[[1]] <- lcp_sf
 
-        plot(result$resistance_crop, main = paste(sp, "edge 1 -- sanity check"))
+        plot(result$resistance_crop, main = paste(run, "edge 1 -- sanity check"))
         plot(st_geometry(lcp_sf), add = TRUE, col = "red", lwd = 2)
         message("SANITY CHECK: confirm the red traced path above hugs low-resistance ",
                 "(dark/low-value) terrain rather than cutting through barriers.")
         sanity_check_done <- TRUE
       } else {
-        warning("  ", sp, ": edge 1 could not be traced -- no sanity-check plot to show; ",
+        warning("  ", run, ": edge 1 could not be traced -- no sanity-check plot to show; ",
                 "continuing with the rest of the run.")
       }
     }
@@ -175,19 +184,20 @@ tryCatch({
     ## Remaining edges, dispatched to the cluster in batches (keep the
     ## returned cluster -- it's rebuilt if a worker died).
     lcp <- trace_lcp_corridors(mst_edges, resistance_path, cl, n_cores,
-                               edge_ids = remaining, batch_size = lcp_batch_size, sp = sp)
+                               edge_ids = remaining, batch_size = lcp_batch_size, sp = run,
+                               buffer_max_m = buffer_max_m)
     cl <- lcp$cl
     edge_paths[remaining] <- lcp$paths[remaining]
 
     n_failed <- sum(vapply(edge_paths, is.null, logical(1)))
     edge_paths <- edge_paths[!vapply(edge_paths, is.null, logical(1))]
     if (length(edge_paths) == 0) {
-      warning(sp, ": no MST edges could be traced -- nothing saved.")
+      warning(run, ": no MST edges could be traced -- nothing saved.")
       next
     }
 
     ## Merge every valid edge's line into one vector layer for this species --
-    ## this merged file is what script 06 reads.
+    ## this merged file is what script 05 reads.
     corridors <- do.call(rbind, edge_paths)
     st_write(corridors, out_path, delete_dsn = TRUE, delete_layer = TRUE, quiet = TRUE)
     message("  -> ", nrow(corridors), " of ", n_edges, " edge(s) traced and saved to ", out_path,

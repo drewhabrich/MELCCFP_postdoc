@@ -9,11 +9,11 @@
 # expensive cost-distance on pairs that could never be within range --
 # cost-distance is always >= edge-to-edge distance when resistance >= 1.
 #
-# Species with dispersal_km > `sparsify_dispersal_km` (search radius ~ the
-# whole study area, so nothing gets pruned) are further sparsified to each
-# PA's `sparsify_knn` nearest partners plus the Euclidean-MST edges, so the
-# downstream cost-distance stage stays feasible and the graph stays connected.
-# (Both settings live in setup_script.R; the pair search itself is
+# The search radius is capped at `max_search_radius_km`: far-dispersing
+# species (ASFL, LYCA), whose kernel radius spans most of the study area,
+# get every pair within that distance instead, so the downstream
+# cost-distance stage stays feasible. (The cap lives in setup_script.R and
+# is applied in species_kernel(); the pair search itself is
 # find_candidate_pairs() in pipeline_functions.R.)
 #
 # Saves per species to Intermediate/01_PA_candidates/:
@@ -27,8 +27,14 @@
 suppressMessages(suppressWarnings(source(file.path("Scripts", "Analysis", "setup_script.R"))))
 
 ## 1. Load the protected area model shapefile ##################################
-pa_mod <- vect(here(pa_dir, "pa_model_5km2.shp"),
-               crs = target_crs)
+## Straight from preprocessing (Scripts/Preprocessing/4-source-raster.R).
+## Simplify boundaries: at 30 m (this pipeline's raster resolution)
+## boundary shape is preserved while vertex count drops substantially,
+## This speeds up every later sf distance/geometry operation on these polygons (scripts 01, 04).
+simplify_tolerance_m <- 30
+pa_mod <- st_read(here(output_dir, "pa_model_filter_500ha.shp"), crs = target_crs, quiet = TRUE) %>%
+  st_simplify(dTolerance = simplify_tolerance_m, preserveTopology = TRUE) %>%
+  vect()
 
 if (!dir.exists(pa_patches_dir)) dir.create(pa_patches_dir)
 if (!dir.exists(pa_pairs_dir)) dir.create(pa_pairs_dir)
@@ -40,7 +46,7 @@ nodes$site_id <- seq_len(nrow(nodes))
 writeVector(nodes, here(pa_patches_dir, "pa_ctroidnodes.shp"), overwrite = TRUE)
 
 ## Also save the PA polygons themselves (not just centroids), with the
-## same site_id -- scripts 03/05 need the actual patch shapes for
+## same site_id -- scripts 02/04 need the actual patch shapes for
 ## edge-to-edge (patch boundary to patch boundary) cost-distance and
 ## corridor tracing, rather than centroid-to-centroid.
 pa_mod$site_id <- seq_len(nrow(pa_mod))
@@ -108,8 +114,7 @@ for (i in seq_len(nrow(specieslist))) {
     search_radius       = search_radius
   )
 
-  candidates <- find_candidate_pairs(pa_sf, pa_mod$site_id, specieslist$dispersal_km[i],
-                                     kernel, cl, n_cores, sp)
+  candidates <- find_candidate_pairs(pa_sf, pa_mod$site_id, kernel, cl, n_cores, sp)
 
   if (is.null(candidates)) {
     warning(sp, ": no candidate pairs at all, even under the kernel's ",
